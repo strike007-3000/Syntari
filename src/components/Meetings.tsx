@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Plus } from "lucide-react";
+import { Plus, Settings } from "lucide-react";
 import AskMeetings from "./AskMeetings";
+import SettingsDialog from "./SettingsDialog";
 import { useStore, MeetingRow } from "../store";
 import { Menu, btn, notify } from "./ui";
 
@@ -15,6 +16,7 @@ const dayLabel = (ms: number) => {
 export default function Meetings() {
   const { listSessions, loadSession, newMeeting, running, deleteSession, renameSession, modelMsg } = useStore();
   const [renaming, setRenaming] = useState<number | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   // An in-flight rename must settle before any button navigates away; a failed save blocks the action so the typed title isn't lost.
   const saving = useRef<Promise<boolean>>(Promise.resolve(true));
   const afterSave = (act: () => unknown) => void saving.current.then((ok) => ok && act());
@@ -48,8 +50,12 @@ export default function Meetings() {
           <h1 className="text-2xl font-semibold">Meetings</h1>
           <p className="mt-0.5 text-sm text-slate-400">Everything stays on this device.</p>
         </div>
-        <button onClick={() => afterSave(newMeeting)} disabled={running} className={btn.primary}><Plus size={14} /> New meeting</button>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setSettingsOpen(true)} className={`${btn.secondary} h-8 px-2.5`} aria-label="Settings" title="Word list, save-to-folder, hide from screen sharing"><Settings size={14} /></button>
+          <button onClick={() => afterSave(newMeeting)} disabled={running} className={btn.primary}><Plus size={14} /> New meeting</button>
+        </div>
       </div>
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       <AskMeetings onSearch={setQ} />
       {rows.length === 0 && (q ? (
         <p className="py-8 text-center text-sm text-slate-400">No meetings match “{q}”.</p>

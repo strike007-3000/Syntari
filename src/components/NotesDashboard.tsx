@@ -51,13 +51,13 @@ function Item({ n }: { n: Note }) {
         className="flex-1 text-left"
         onDoubleClick={() => setEditing(true)}
         onClick={() => {
-          if (n.citation?.start === undefined) return;
-          // citations carry seconds, not chunk ids: jump to the nearest chunk by timestamp
-          const t = n.citation.start * 1000;
+          if (!transcript.length) return;
+          // citations carry seconds, not chunk ids: jump to the nearest chunk by timestamp; a note without one uses its own time
+          const t = n.citation?.start !== undefined ? n.citation.start * 1000 : n.ts;
           const nearest = transcript.reduce<TranscriptChunk | null>((b, c) => (!b || Math.abs(c.ts - t) < Math.abs(b.ts - t) ? c : b), null);
           inspect(nearest?.id ?? null);
         }}
-        title={n.citation?.start !== undefined ? "Show in transcript (double-click to edit)" : "Double-click to edit"}
+        title={transcript.length ? "Show in transcript (double-click to edit)" : "Double-click to edit"}
       >
         <span className={n.done ? "line-through opacity-50" : ""}>{body}</span>
         {n.kind === "action" && (n.owner || n.due) && (
