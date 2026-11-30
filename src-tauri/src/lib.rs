@@ -93,6 +93,41 @@ fn recording_size(app: AppHandle, session_id: i64) -> Result<u64, String> {
     Ok(audio::recording::size(&audio::recording::dir(&app.path().app_data_dir().map_err(|e| e.to_string())?, session_id)))
 }
 
+/// A WAV of up to `secs` of saved audio from `start_ms`, for playing a transcript line.
+#[tauri::command]
+fn recording_clip(app: AppHandle, session_id: i64, start_ms: u64, secs: u64) -> Result<tauri::ipc::Response, String> {
+    let d = audio::recording::dir(&app.path().app_data_dir().map_err(|e| e.to_string())?, session_id);
+    let wav = audio::recording::clip(&d, start_ms, secs.min(600))?;
+    if wav.is_empty() { return Err("No saved audio at that point".into()) }
+    Ok(tauri::ipc::Response::new(wav))
+}
+
+#[tauri::command]
+fn set_terms(terms: String) {
+    ai::set_terms(&terms);
+}
+
+fn existing_folder(folder: &str) -> Result<&std::path::Path, String> {
+    let p = std::path::Path::new(folder);
+    if p.is_absolute() && p.is_dir() { Ok(p) } else { Err(format!("\"{folder}\" is not an existing folder (use the full path)")) }
+}
+
+#[tauri::command]
+fn check_folder(folder: String) -> Result<(), String> {
+    existing_folder(&folder).map(|_| ())
+}
+
+/// Writes a meeting's Markdown into the user's chosen folder. The name depends only on the meeting, so each save replaces the last.
+#[tauri::command]
+fn save_markdown(folder: String, name: String, content: String) -> Result<(), String> {
+    let dir = existing_folder(&folder)?;
+    // the name comes from the webview: a plain `.md` file name, never a path
+    if !name.ends_with(".md") || name.starts_with('.') || name.contains(['/', '\\', ':']) { return Err(format!("Bad file name {name}")) }
+    let (tmp, path) = (dir.join(format!(".{name}.tmp")), dir.join(&name));
+    // write then rename, so a sync tool or a crash never sees half a file
+    std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("Cannot save to {}: {e}", path.display()))
+}
+
 #[tauri::command]
 fn set_paused(st: State<'_, AppState>, paused: bool) {
     st.cap.pause.set(paused);
@@ -396,6 +431,10 @@ pub fn run() {
             export_markdown,
             backup_path,
             recording_size,
+            recording_clip,
+            set_terms,
+            check_folder,
+            save_markdown,
             set_paused,
             list_mics,
             list_recordings,
@@ -429,4 +468,25 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_markdown_replaces_in_place_and_rejects_paths() {
+        let d = std::env::temp_dir().join(format!("syntari_save_test_{}", fastrand::u32(..)));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.to_string_lossy().to_string();
+        save_markdown(f.clone(), "2026-01-02-syntari-3.md".into(), "one".into()).unwrap();
+        save_markdown(f.clone(), "2026-01-02-syntari-3.md".into(), "two".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("2026-01-02-syntari-3.md")).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1); // no temp file left behind
+        for bad in ["../x.md", "a/b.md", ".hidden.md", "x.txt", "c:x.md"] {
+            assert!(save_markdown(f.clone(), bad.into(), "x".into()).is_err(), "{bad}");
+        }
+        assert!(save_markdown("relative".into(), "a.md".into(), "x".into()).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

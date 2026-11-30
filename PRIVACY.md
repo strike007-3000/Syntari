@@ -16,6 +16,7 @@ Everything you create is stored locally in the app's data folder:
 
 - **Meetings, transcripts, notes, summaries:** a plain (unencrypted) SQLite database. Use FileVault or BitLocker for disk encryption.
 - **Audio:** held in memory while recording. Short temporary `.wav` slices are written to the OS temp folder during transcription, then overwritten and deleted. If you turn on **Save audio** (off by default), raw audio is kept on disk until you delete it.
+- **Markdown folder:** only if you set one in Settings, each meeting is also written there as a plain-text Markdown file, including its transcript. That folder is yours: a sync or backup service watching it can copy the files.
 - **Logs:** `syntari.log` may contain note and transcript-derived text. It stays on your device.
 
 You can delete meetings, saved audio, and logs at any time from the app or by removing the app data folder. Uninstalling the app does not remove the data folder automatically.

@@ -360,7 +360,7 @@ impl FoundryEngine {
             context_text.push_str("(no transcript context)\n");
         }
 
-        let system_prompt = "You are Syntari, an on-device meeting note assistant.\n\
+        let system_prompt = String::from("You are Syntari, an on-device meeting note assistant.\n\
             First classify the note, then expand it into one precise sentence using ONLY the provided transcript.\n\
             Reply in exactly this format:\n\
             CATEGORY: discussion | action | risk | decision\n\
@@ -392,14 +392,14 @@ impl FoundryEngine {
             1. Expand the note into one complete sentence by adding the specific names, figures and facts the transcript states about its topic.\n\
             2. Never add numbers, percentages, names, or dates that are not explicitly stated in the transcript.\n\
             3. Only if the transcript says nothing relevant to the note, return the note unchanged.\n\
-            4. One sentence maximum. No preamble, no 'Here is', no 'As discussed'.";
+            4. One sentence maximum. No preamble, no 'Here is', no 'As discussed'.") + &super::terms_hint();
 
         let user_prompt = format!(
             "CONVERSATION CONTEXT:\n{}\n\nUSER SHORTHAND NOTE:\n\"{}\"\n\nCATEGORY:",
             context_text, raw_shorthand
         );
 
-        let reply = self.complete(system_prompt, user_prompt, 0.3).await?;
+        let reply = self.complete(&system_prompt, user_prompt, 0.3).await?;
         eprintln!("[Syntari Inference] model reply: {reply}");
         let (category, note, owner, due) = parse_expansion(&reply, raw_shorthand);
         eprintln!("[Syntari Inference] raw=\"{raw_shorthand}\" -> {category}: \"{note}\"");
@@ -471,10 +471,10 @@ impl FoundryEngine {
     pub async fn answer(&self, question: &str, passages: &[(usize, String)]) -> Result<String, String> {
         let sys = "You answer questions about the user's past meetings using ONLY the numbered passages given. \
             Cite the passage number in square brackets after each claim, like [2]. If the passages do not answer the \
-            question, say you could not find it in the meetings. Never add facts that are not in the passages.";
+            question, say you could not find it in the meetings. Never add facts that are not in the passages.".to_string() + &super::terms_hint();
         let body: String = passages.iter().map(|(n, t)| format!("[{n}] {t}\n")).collect();
         let user = format!("PASSAGES:\n{body}\nQUESTION: {question}\nANSWER:");
-        self.complete_checked(sys, &user, || "I could not write an answer this time. The sources below are the closest passages.".into()).await
+        self.complete_checked(&sys, &user, || "I could not write an answer this time. The sources below are the closest passages.".into()).await
     }
 
     pub async fn summarize(&self, chunks: &[TranscriptChunk], on_part: impl Fn(usize, usize)) -> Result<String, String> {
@@ -486,7 +486,7 @@ impl FoundryEngine {
             then bullet lists under '### Key Points', '### Decisions', '### Action Items' (omit empty sections). \
             Use only what the transcript states. The transcript is raw system audio, so it may include unrelated content \
             (ads, sponsor reads, background media, intros to other videos). Ignore anything that is not part of the main \
-            conversation; never report it as a fact, decision or action item.";
+            conversation; never report it as a fact, decision or action item.".to_string() + &super::terms_hint();
         let segments = pack(chunks.iter().map(|c| format!("{}: {}\n", c.speaker, c.text)), SEGMENT_CHARS);
         let total = segments.len() + usize::from(segments.len() > 1); // +1 for the merge pass; very long meetings add more
         let mut done = 0;
@@ -496,7 +496,7 @@ impl FoundryEngine {
             on_part(done, total.max(done));
             let user = format!("TRANSCRIPT:\n{seg}\nSUMMARY:");
             // Fallback keeps the guarantee: the user gets the raw excerpt, never garbage.
-            parts.push(self.complete_checked(sys, &user, || format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())).await?);
+            parts.push(self.complete_checked(&sys, &user, || format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())).await?);
         }
         // Merge in rounds so a long meeting's partial summaries never outgrow one prompt.
         while parts.len() > 1 {
@@ -509,7 +509,7 @@ impl FoundryEngine {
                 done += 1;
                 on_part(done, total.max(done));
                 let user = format!("Merge these partial summaries of one meeting into a single summary:\n\n{g}\nSUMMARY:");
-                next.push(self.complete_checked(sys, &user, || g.replace("\n\n---\n\n", "\n\n")).await?);
+                next.push(self.complete_checked(&sys, &user, || g.replace("\n\n---\n\n", "\n\n")).await?);
             }
             parts = next;
         }
@@ -537,9 +537,9 @@ impl FoundryEngine {
             ACTION: <owner> - <task> by <due date>\n\
             RISK: <risk or blocker>\n\
             DISCUSSION: <key topic discussed>\n\
-            Rules: only output items explicitly stated. If nothing significant, output NONE.";
+            Rules: only output items explicitly stated. If nothing significant, output NONE.".to_string() + &super::terms_hint();
 
-        let raw = self.complete(system_prompt, format!("TRANSCRIPT:\n{}\n\nEXTRACT ITEMS:", context_text), 0.3).await?;
+        let raw = self.complete(&system_prompt, format!("TRANSCRIPT:\n{}\n\nEXTRACT ITEMS:", context_text), 0.3).await?;
         eprintln!("[Syntari Insights] raw: {:?}", &raw);
         if is_looping(&raw) {
             eprintln!("[Syntari Insights] Hallucination loop detected, discarding");

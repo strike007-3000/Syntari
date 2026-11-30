@@ -1,15 +1,58 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, ChevronLeft, ArrowDown } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, ChevronLeft, ArrowDown, Play, Square } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { fmtClock } from "../types";
+import { notify } from "./ui";
+
+const CLIP_SECS = 300; // shortcut: plays five minutes from the clicked line, then stops; click another line to carry on
+
+/** Plays a meeting's saved audio from a given moment. `now` is the meeting time (ms) being heard, null when silent. */
+function useClipPlayer(sessionId: number | null, enabled: boolean) {
+  const audio = useRef<HTMLAudioElement | null>(null);
+  const turn = useRef(0); // a slower earlier click must not start after a later one
+  const [now, setNow] = useState<number | null>(null);
+  const stop = useCallback(() => {
+    turn.current++;
+    if (audio.current) { audio.current.pause(); URL.revokeObjectURL(audio.current.src); audio.current = null; }
+    setNow(null);
+  }, []);
+  useEffect(() => stop, [sessionId, enabled, stop]); // leaving the meeting, or starting to record, ends playback
+  const play = async (startMs: number) => {
+    stop();
+    const mine = turn.current;
+    try {
+      const wav = await invoke<ArrayBuffer>("recording_clip", { sessionId, startMs, secs: CLIP_SECS });
+      if (mine !== turn.current) return;
+      const a = new Audio(URL.createObjectURL(new Blob([wav], { type: "audio/wav" })));
+      a.ontimeupdate = () => setNow(startMs + a.currentTime * 1000);
+      a.onended = stop;
+      audio.current = a;
+      setNow(startMs);
+      await a.play();
+    } catch (e) {
+      if (mine === turn.current) stop();
+      notify(`Cannot play audio: ${e}`);
+    }
+  };
+  return { now, play, stop };
+}
 
 export default function TranscriptDrawer() {
-  const { transcript: raw, focusChunk, toggleExcluded, running, summarizing } = useStore();
+  const { transcript: raw, focusChunk, toggleExcluded, running, summarizing, sessionId } = useStore();
   const transcript = useMemo(() => [...raw].sort((a, b) => a.ts - b.ts), [raw]); // mic and system chunks arrive out of order
   const stick = useRef(true); // follow the live tail only while the user hasn't scrolled up
   const [away, setAway] = useState(false); // scrolled up: offer a jump back to the live tail
   const [open, setOpen] = useState(() => window.innerWidth >= 1100); // narrow windows start with the notes, transcript one click away
   const endRef = useRef<HTMLDivElement>(null);
+  const [hasAudio, setHasAudio] = useState(false); // saved audio exists for this meeting
+  useEffect(() => {
+    if (sessionId === null || running) return setHasAudio(false);
+    invoke<number>("recording_size", { sessionId }).then((b) => setHasAudio(b > 0)).catch(() => setHasAudio(false));
+  }, [sessionId, running]);
+  const { now, play, stop } = useClipPlayer(sessionId, hasAudio);
+  const playing = now === null ? null : transcript.reduce<number | null>((id, c) => (c.ts <= now ? c.id : id), null); // the line being heard
+  useEffect(() => { if (playing !== null) document.getElementById(`chunk-${playing}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [playing]);
 
   useEffect(() => {
     if (focusChunk !== null) {
@@ -39,10 +82,14 @@ export default function TranscriptDrawer() {
       >
         {transcript.length === 0 && <p className="text-xs text-slate-400">Live transcript appears here once you start.</p>}
         {transcript.map((c) => (
-          <p key={c.id} id={`chunk-${c.id}`} className={`group relative rounded p-1 ${c.id === focusChunk ? "bg-accent/20" : ""}`}>
+          <p key={c.id} id={`chunk-${c.id}`} className={`group relative rounded p-1 ${c.id === focusChunk ? "bg-accent/20" : c.id === playing ? "bg-accent/10" : ""}`}>
             {/* only the text is dimmed, so the "include" button on an excluded line stays readable */}
             <span className={c.excluded ? "opacity-40 line-through" : ""}>
-              <span className="mr-1.5 font-mono text-xs text-slate-400">{fmtClock(c.ts)}</span>
+              {hasAudio ? (
+                <button onClick={() => (c.id === playing ? stop() : play(c.ts))} aria-label={c.id === playing ? "Stop playback" : `Play from ${fmtClock(c.ts)}`} title={c.id === playing ? "Stop" : "Play the saved audio from here"} className="mr-1.5 inline-flex items-center gap-1 rounded font-mono text-xs text-slate-400 hover:text-accent">
+                  {c.id === playing ? <Square size={9} /> : <Play size={9} />}{fmtClock(c.ts)}
+                </button>
+              ) : <span className="mr-1.5 font-mono text-xs text-slate-400">{fmtClock(c.ts)}</span>}
               <b className={`mr-1 font-semibold ${c.speaker === "You" ? "text-emerald-400" : "text-accent"}`}>{c.speaker}</b> {c.text}
             </span>
             {!running && !summarizing && (

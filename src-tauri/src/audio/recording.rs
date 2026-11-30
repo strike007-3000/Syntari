@@ -38,6 +38,26 @@ pub fn list(app_data: &Path) -> Vec<(i64, u64, u64, u64)> {
     }).collect()
 }
 
+/// Up to `secs` of both tracks mixed to mono from `start_ms`, as a WAV for playback. Empty past the end of the audio.
+pub fn clip(dir: &Path, start_ms: u64, secs: u64) -> Result<Vec<u8>, String> {
+    let (at, n) = (start_ms as usize * RATE / 1000, secs as usize * RATE);
+    let (a, b) = (read_range(dir.join("me.pcm"), at, n)?, read_range(dir.join("them.pcm"), at, n)?);
+    let mix: Vec<f32> = (0..a.len().max(b.len())).map(|i| (a.get(i).unwrap_or(&0.0) + b.get(i).unwrap_or(&0.0)).clamp(-1.0, 1.0)).collect();
+    Ok(if mix.is_empty() { Vec::new() } else { create_wav_buffer(&mix, RATE as u32) })
+}
+
+/// `n` samples from sample `at`; a missing file is an empty track, as in `read`.
+fn read_range(path: PathBuf, at: usize, n: usize) -> Result<Vec<f32>, String> {
+    let mut f = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+    };
+    let mut b = Vec::new();
+    f.seek(SeekFrom::Start(at as u64 * 2)).and_then(|_| f.take(n as u64 * 2).read_to_end(&mut b)).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    Ok(b.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0).collect())
+}
+
 pub struct Recorder {
     me: File,
     them: File,
@@ -127,6 +147,22 @@ mod tests {
         assert!((v[100] - 0.5).abs() < 1e-3 && (v[101] + 0.5).abs() < 1e-3);
         assert_eq!(size(&d), 204);
         assert!(read(d.join("nothing.pcm")).unwrap().is_empty()); // a missing track is just empty
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn clip_mixes_both_tracks_from_the_requested_point() {
+        let d = std::env::temp_dir().join(format!("syntari_clip_test_{}", fastrand::u32(..)));
+        let mut r = Recorder::open(&d).unwrap();
+        r.write(false, 16_000, &[0.25; 100]); // mic, 1 s in
+        r.write(true, 16_000, &[0.5; 50]); // system, same moment, shorter
+        drop(r);
+        let wav = clip(&d, 1000, 5).unwrap();
+        assert_eq!(wav.len(), 44 + 100 * 2); // the longer track decides the length
+        let s = |i: usize| i16::from_le_bytes([wav[44 + i * 2], wav[45 + i * 2]]) as f32 / 32768.0;
+        assert!((s(0) - 0.75).abs() < 1e-3 && (s(99) - 0.25).abs() < 1e-3);
+        assert!(clip(&d, 600_000, 5).unwrap().is_empty()); // past the end: nothing, not an error
+        assert!(clip(&d.join("nope"), 0, 5).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 }

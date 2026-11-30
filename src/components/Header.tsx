@@ -6,6 +6,7 @@ import { useStore } from "../store";
 import { AudioLevels, fmtClock } from "../types";
 import { toMarkdown } from "./NotesDashboard";
 import RecordingControls from "./RecordingControls";
+import SettingsDialog from "./SettingsDialog";
 import { Menu, btn, notify } from "./ui";
 
 const Meter = ({ label, icon, v }: { label: string; icon: React.ReactNode; v: number }) => {
@@ -42,6 +43,7 @@ const banner = "flex w-full items-center gap-2 border-b px-4 py-1.5 text-left te
 export default function Header() {
   const { running, paused, pause, resume, sessionElapsedSeconds, modelMsg, modelsReady, start, stop, tickTimer, setScreen, loaded, notes, summary, summaryStale, transcript, dbError, dismissDbError, backup } = useStore();
   const [version, setVersion] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
   const [hasSystemAudio, setHasSystemAudio] = useState<boolean | null>(null);
 
@@ -118,11 +120,13 @@ export default function Header() {
               { label: "Copy Markdown", onClick: () => navigator.clipboard.writeText(toMarkdown(notes, summary, summaryStale)).then(() => notify("Copied to clipboard"), notify) },
               { label: "Export .md", title: "Save to your Downloads folder", onClick: () => invoke("export_markdown", { content: toMarkdown(notes, summary, summaryStale, transcript) }).catch(notify) },
               { label: "Back up data", title: "Save a copy of the whole meetings database to your Downloads folder", onClick: () => backup().catch((e) => notify(`Backup failed: ${e}`)) },
+              { label: "Settings…", title: "Word list, save-to-folder, hide from screen sharing", onClick: () => setSettingsOpen(true) },
               { label: "Open logs", title: "Open the log folder (attach syntari.log to bug reports)", onClick: () => invoke("open_logs").catch(notify) },
             ]}
           />
         </div>
       </header>
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {modelMsg && (
         <div className={`${banner} border-amber-500/30 bg-amber-500/10 text-amber-400`} title="One-time download of the on-device models; recording unlocks when it finishes">{modelMsg}</div>
       )}

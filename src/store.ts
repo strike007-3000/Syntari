@@ -58,6 +58,7 @@ interface State {
   deleteNote: (id: string) => void;
   editNote: (id: string, text: string) => void;
   renameSession: (id: number, title: string) => Promise<void>;
+  sessionStart: (id: number) => Promise<number>; // started_at, ms
   paused: boolean;
   pausedAt: number | null; // while paused the meeting clock stands still
   pause: () => Promise<void>;
@@ -442,6 +443,10 @@ export const useStore = create<State>((set, get) => ({
     editedNotes.add(id);
     set((s) => ({ notes: s.notes.map((n) => (n.id === id ? { ...n, expanded: text } : n)) }));
     persist((d) => d.execute("UPDATE notes SET expanded=? WHERE id=?", [text, id]));
+  },
+
+  async sessionStart(id) {
+    return (await (await getDb()).select<{ started_at: number }[]>("SELECT started_at FROM sessions WHERE id=?", [id]))[0]?.started_at ?? 0;
   },
 
   async renameSession(id, title) {

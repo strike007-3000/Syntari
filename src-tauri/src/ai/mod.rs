@@ -8,6 +8,20 @@ pub const LOOKAHEAD_MS: u64 = 10_000;
 
 pub type Transcript = Mutex<Vec<TranscriptChunk>>;
 
+/// The user's word list (names, jargon): one comma-joined line, set from Settings and read when a prompt is built.
+static TERMS: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_terms(raw: &str) {
+    let list: Vec<&str> = raw.split([',', '\n']).map(str::trim).filter(|t| !t.is_empty()).collect();
+    *TERMS.lock().unwrap() = list.join(", ").chars().take(1500).collect(); // shortcut: a hard cap, so a huge list can't crowd out the transcript
+}
+
+/// A line to append to a system prompt; empty when there is no word list.
+pub fn terms_hint() -> String {
+    let t = TERMS.lock().unwrap();
+    if t.is_empty() { String::new() } else { format!("\nKnown names and terms (spell them exactly like this when the text refers to them; never take facts from this list): {t}") }
+}
+
 /// Converts millisecond-based session timestamp to seconds for Foundry Engine.
 pub fn ms_to_secs(ms: u64) -> f64 {
     ms as f64 / 1000.0
@@ -42,6 +56,14 @@ pub fn get_window_chunks(tr: &Transcript, ts_ms: u64) -> Vec<TranscriptChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_list_is_cleaned_and_hinted() {
+        set_terms(" Syntari,\n Foundry Local ,, ");
+        assert!(terms_hint().ends_with(": Syntari, Foundry Local"));
+        set_terms("  ");
+        assert_eq!(terms_hint(), "");
+    }
 
     #[test]
     fn test_context_window_normal() {

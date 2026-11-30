@@ -9,9 +9,13 @@ import NotesDashboard from "./components/NotesDashboard";
 import Meetings from "./components/Meetings";
 import TranscriptDrawer from "./components/TranscriptDrawer";
 import { Toasts } from "./components/ui";
+import { applySettings } from "./settings";
+import { useAutoSave } from "./autosave";
 
 export default function App() {
   const { pushChunk, screen } = useStore();
+  useAutoSave();
+  useEffect(applySettings, []);
 
   useEffect(() => {
     const set = useStore.setState;
