@@ -14,7 +14,8 @@ function useClipPlayer(sessionId: number | null, enabled: boolean) {
   const [now, setNow] = useState<number | null>(null);
   const stop = useCallback(() => {
     turn.current++;
-    if (audio.current) { audio.current.pause(); URL.revokeObjectURL(audio.current.src); audio.current = null; }
+    const a = audio.current;
+    if (a) { a.ontimeupdate = a.onended = null; a.pause(); URL.revokeObjectURL(a.src); audio.current = null; } // pause fires a last timeupdate that would otherwise bring the "playing" state back
     setNow(null);
   }, []);
   useEffect(() => stop, [sessionId, enabled, stop]); // leaving the meeting, or starting to record, ends playback
