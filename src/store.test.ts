@@ -28,3 +28,20 @@ it("freezes the meeting clock while paused and does not count the pause on resum
   expect(clockNow(useStore.getState()) - useStore.getState().startedAt).toBe(11_000);
   vi.useRealTimers();
 });
+
+it("pre-summarizes the live transcript after a poll, without excluded lines", async () => {
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === "extract_insights" ? [[], 0] : 0));
+  useStore.setState({
+    running: true, sessionId: 7, startedAt: 0, paused: false, pausedAt: null,
+    transcript: [
+      { id: "a", ts: 2000, speaker: "A", text: "second" },
+      { id: "b", ts: 1000, speaker: "A", text: "first" },
+      { id: "c", ts: 3000, speaker: "A", text: "dropped", excluded: true },
+    ] as never,
+  });
+  await pollInsights();
+  const call = vi.mocked(invoke).mock.calls.find((c) => c[0] === "presummarize_transcript");
+  expect((call?.[1] as { chunks: { text: string }[] }).chunks.map((c) => c.text)).toEqual(["first", "second"]);
+  useStore.setState({ running: false });
+});

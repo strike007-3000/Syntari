@@ -287,6 +287,8 @@ async fn expand_note(
     context: Option<Vec<ai::engine::TranscriptChunk>>,
 ) -> Result<EnhancedResult, String> {
     let st = app.state::<AppState>();
+    // From now until the reply, background model work (insight polls, rolling summaries) stands aside.
+    let _priority = st.ai_engine.read().await.expansion_guard();
 
     // 1. Lookahead: Check without holding the session mutex lock during sleep
     let is_running = st.session.lock().unwrap().is_some();
@@ -317,6 +319,9 @@ async fn extract_insights(app: AppHandle, from: usize) -> Result<(Vec<InsightIte
     let st = app.state::<AppState>();
     let chunks: Vec<_> = st.tr.lock().unwrap().iter().skip(from).cloned().collect();
     let engine = st.ai_engine.read().await;
+    if engine.expansion_pending() {
+        return Ok((Vec::new(), from)); // a note is being expanded: skip this poll, the cursor keeps these chunks for the next one
+    }
     Ok((engine.extract_insights(&chunks).await?, from + chunks.len()))
 }
 
@@ -325,6 +330,14 @@ async fn summarize_transcript(app: AppHandle, chunks: Vec<ai::engine::Transcript
     let st = app.state::<AppState>();
     let engine = st.ai_engine.read().await;
     engine.summarize(&chunks, |i, n| { let _ = app.emit("summarize-progress", serde_json::json!({ "part": i, "total": n })); }).await
+}
+
+/// Summarizes finished 4000-char windows of the live transcript while the model is idle, so the stop-time summary only does the tail.
+#[tauri::command]
+async fn presummarize_transcript(app: AppHandle, chunks: Vec<ai::engine::TranscriptChunk>) -> Result<usize, String> {
+    let st = app.state::<AppState>();
+    let engine = st.ai_engine.read().await;
+    engine.presummarize(&chunks).await
 }
 
 /// Answer from passages the frontend retrieved; each is (number, "meeting, time: text").
@@ -445,6 +458,7 @@ pub fn run() {
             open_logs,
             extract_insights,
             summarize_transcript,
+            presummarize_transcript,
             ask_meetings
         ])
         .build(tauri::generate_context!())
