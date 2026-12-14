@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub type Progress = Arc<dyn Fn(&str, f64) + Send + Sync>;
@@ -41,7 +42,66 @@ pub struct FoundryEngine {
     audio_session: Option<AudioSession>,
     chat_session: Option<ChatSession>,
     is_ready: bool,
-    chat_lock: tokio::sync::Mutex<()>, // one chat request at a time; transcription does not wait behind it
+    lane: Lane, // one chat request at a time; transcription does not wait behind it
+    segment_cache: std::sync::Mutex<std::collections::HashMap<u64, String>>, // finished segment summaries, keyed by a hash of the prompt
+    segment_gate: tokio::sync::Mutex<()>, // serializes segment summaries so a repeat of in-flight work hits the cache
+    final_summary: AtomicBool, // a stop-time summary is running: background pre-summarizing yields to it
+}
+
+/// The one chat model serves one request at a time. Note expansion is what the user is waiting on,
+/// so background work (insight polls, rolling summaries) queues behind any pending expansion.
+#[derive(Default)]
+pub struct Lane {
+    lock: tokio::sync::Mutex<()>,
+    pending: Arc<AtomicUsize>,
+}
+
+/// Held from the moment a note expansion is requested until it is done.
+pub struct ExpansionGuard(Arc<AtomicUsize>);
+
+impl Drop for ExpansionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Lane {
+    pub fn expansion_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn expansion_guard(&self) -> ExpansionGuard {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        ExpansionGuard(self.pending.clone())
+    }
+
+    /// Takes the model for an expansion; it goes ahead of background work that is merely waiting.
+    pub async fn acquire_priority(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
+    /// Takes the model for background work: waits while any expansion is pending, and steps aside if one
+    /// arrives while this was queued. Expansions are short, so this cannot starve the background for long.
+    pub async fn acquire_background(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        loop {
+            while self.expansion_pending() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let guard = self.lock.lock().await;
+            if !self.expansion_pending() {
+                return guard;
+            }
+        }
+    }
+}
+
+/// Cache key for one segment summary: the prompt text decides the output, so an edit or an excluded line changes the key.
+fn segment_key(sys: &str, seg: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sys.hash(&mut h);
+    seg.hash(&mut h);
+    h.finish()
 }
 
 /// The only network access in the app: one-time model download when the cache is empty.
@@ -168,7 +228,10 @@ impl FoundryEngine {
             audio_session: None,
             chat_session: None,
             is_ready: false,
-            chat_lock: Default::default(),
+            lane: Default::default(),
+            segment_cache: Default::default(),
+            segment_gate: Default::default(),
+            final_summary: AtomicBool::new(false),
         }
     }
 
@@ -242,7 +305,10 @@ impl FoundryEngine {
             audio_session: Some(audio_session),
             chat_session: Some(chat_session),
             is_ready: true,
-            chat_lock: Default::default(),
+            lane: Default::default(),
+            segment_cache: Default::default(),
+            segment_gate: Default::default(),
+            final_summary: AtomicBool::new(false),
         })
     }
 
@@ -319,6 +385,15 @@ impl FoundryEngine {
             speaker: speaker.to_string(),
             text: trimmed.to_string(),
         }])
+    }
+
+    pub fn expansion_pending(&self) -> bool {
+        self.lane.expansion_pending()
+    }
+
+    /// Call as soon as a note expansion is requested, before its lookahead wait, so background work stands aside.
+    pub fn expansion_guard(&self) -> ExpansionGuard {
+        self.lane.expansion_guard()
     }
 
     /// Contextual Expansion using the [T - 45s, T + 10s] window
@@ -422,8 +497,13 @@ impl FoundryEngine {
 
     /// One-shot LLM call; returns the concatenated text of the response.
     async fn complete(&self, system: &str, user: String, temperature: f32) -> Result<String, String> {
+        self.complete_as(system, user, temperature, false).await
+    }
+
+    /// `background` work (insights, summaries) waits for any pending note expansion.
+    async fn complete_as(&self, system: &str, user: String, temperature: f32, background: bool) -> Result<String, String> {
         let session = self.chat_session.as_ref().ok_or("AI model not loaded")?;
-        let _one_at_a_time = self.chat_lock.lock().await;
+        let _one_at_a_time = if background { self.lane.acquire_background().await } else { self.lane.acquire_priority().await };
         let request = Request::from_items(vec![
             Item::system_message(vec![Item::text(system)]),
             Item::user_message(vec![Item::text(user)]),
@@ -456,8 +536,12 @@ impl FoundryEngine {
 
     /// Runs `complete` and rejects looping/degenerate output, retrying hotter; `fallback` is used if every try fails.
     async fn complete_checked(&self, system: &str, user: &str, fallback: impl FnOnce() -> String) -> Result<String, String> {
+        self.complete_checked_as(system, user, false, fallback).await
+    }
+
+    async fn complete_checked_as(&self, system: &str, user: &str, background: bool, fallback: impl FnOnce() -> String) -> Result<String, String> {
         for temp in [0.3, 0.6, 0.9] {
-            let out = self.complete(system, user.to_string(), temp).await?;
+            let out = self.complete_as(system, user.to_string(), temp, background).await?;
             if !out.is_empty() && !is_degenerate(&out) {
                 return Ok(out);
             }
@@ -477,30 +561,97 @@ impl FoundryEngine {
         self.complete_checked(&sys, &user, || "I could not write an answer this time. The sources below are the closest passages.".into()).await
     }
 
-    pub async fn summarize(&self, chunks: &[TranscriptChunk], on_part: impl Fn(usize, usize)) -> Result<String, String> {
-        if chunks.is_empty() {
-            return Err("Transcript is empty".into());
-        }
-        const SEGMENT_CHARS: usize = 4000; // keeps each prompt well inside the small model's context
-        let sys = "You summarize meeting transcripts. Write a concise markdown summary: a short overview paragraph, \
+    const SEGMENT_CHARS: usize = 4000; // keeps each prompt well inside the small model's context
+
+    fn summary_system() -> String {
+        "You summarize meeting transcripts. Write a concise markdown summary: a short overview paragraph, \
             then bullet lists under '### Key Points', '### Decisions', '### Action Items' (omit empty sections). \
             Use only what the transcript states. The transcript is raw system audio, so it may include unrelated content \
             (ads, sponsor reads, background media, intros to other videos). Ignore anything that is not part of the main \
-            conversation; never report it as a fact, decision or action item.".to_string() + &super::terms_hint();
-        let segments = pack(chunks.iter().map(|c| format!("{}: {}\n", c.speaker, c.text)), SEGMENT_CHARS);
+            conversation; never report it as a fact, decision or action item.".to_string() + &super::terms_hint()
+    }
+
+    fn pack_transcript(chunks: &[TranscriptChunk]) -> Vec<String> {
+        pack(chunks.iter().map(|c| format!("{}: {}\n", c.speaker, c.text)), Self::SEGMENT_CHARS)
+    }
+
+    /// Summary of one segment. With `reuse`, an identical segment already summarized comes from the cache;
+    /// without it (an explicit regenerate) the model runs again. Failed generations are never cached.
+    async fn summarize_segment(&self, sys: &str, seg: &str, background: bool, reuse: bool) -> Result<String, String> {
+        let key = segment_key(sys, seg);
+        // One segment at a time: a stop-time summary that needs the segment pre-summarizing is generating waits for it, then hits the cache.
+        let _gate = self.segment_gate.lock().await;
+        if reuse {
+            if let Some(hit) = self.segment_cache.lock().unwrap().get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let user = format!("TRANSCRIPT:\n{seg}\nSUMMARY:");
+        // Fallback keeps the guarantee: the user gets the raw excerpt, never garbage.
+        let failed = AtomicBool::new(false);
+        let out = self.complete_checked_as(sys, &user, background, || {
+            failed.store(true, Ordering::SeqCst);
+            format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())
+        }).await?;
+        if !failed.load(Ordering::SeqCst) {
+            let mut cache = self.segment_cache.lock().unwrap();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, out.clone());
+        }
+        Ok(out)
+    }
+
+    /// While recording: summarizes every completed segment (all but the last, which is still growing) that is not cached yet.
+    /// Runs only when the model is idle (behind note expansions) and yields to a stop-time summary.
+    pub async fn presummarize(&self, chunks: &[TranscriptChunk]) -> Result<usize, String> {
+        if self.chat_session.is_none() || chunks.is_empty() {
+            return Ok(0);
+        }
+        let sys = Self::summary_system();
+        let segments = Self::pack_transcript(chunks);
+        let mut done = 0;
+        for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+            if self.final_summary.load(Ordering::SeqCst) {
+                break;
+            }
+            if self.segment_cache.lock().unwrap().contains_key(&segment_key(&sys, seg)) {
+                continue;
+            }
+            self.summarize_segment(&sys, seg, true, true).await?;
+            done += 1;
+        }
+        Ok(done)
+    }
+
+    /// Summarize a whole transcript. Long transcripts are summarized in segments, then merged;
+    /// segments already summarized while recording come from the cache.
+    pub async fn summarize(&self, chunks: &[TranscriptChunk], reuse: bool, on_part: impl Fn(usize, usize)) -> Result<String, String> {
+        if chunks.is_empty() {
+            return Err("Transcript is empty".into());
+        }
+        struct Flag<'a>(&'a AtomicBool);
+        impl Drop for Flag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.final_summary.store(true, Ordering::SeqCst);
+        let _flag = Flag(&self.final_summary);
+        let sys = Self::summary_system();
+        let segments = Self::pack_transcript(chunks);
         let total = segments.len() + usize::from(segments.len() > 1); // +1 for the merge pass; very long meetings add more
         let mut done = 0;
         let mut parts = Vec::new();
         for seg in segments {
             done += 1;
             on_part(done, total.max(done));
-            let user = format!("TRANSCRIPT:\n{seg}\nSUMMARY:");
-            // Fallback keeps the guarantee: the user gets the raw excerpt, never garbage.
-            parts.push(self.complete_checked(&sys, &user, || format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())).await?);
+            parts.push(self.summarize_segment(&sys, &seg, true, reuse).await?);
         }
         // Merge in rounds so a long meeting's partial summaries never outgrow one prompt.
         while parts.len() > 1 {
-            let mut groups = pack(parts.iter().map(|p| format!("{p}\n\n---\n\n")), SEGMENT_CHARS);
+            let mut groups = pack(parts.iter().map(|p| format!("{p}\n\n---\n\n")), Self::SEGMENT_CHARS);
             if groups.len() >= parts.len() {
                 groups = vec![groups.concat()]; // each partial already fills a prompt: merge the lot rather than loop forever
             }
@@ -509,7 +660,7 @@ impl FoundryEngine {
                 done += 1;
                 on_part(done, total.max(done));
                 let user = format!("Merge these partial summaries of one meeting into a single summary:\n\n{g}\nSUMMARY:");
-                next.push(self.complete_checked(&sys, &user, || g.replace("\n\n---\n\n", "\n\n")).await?);
+                next.push(self.complete_checked_as(&sys, &user, true, || g.replace("\n\n---\n\n", "\n\n")).await?);
             }
             parts = next;
         }
@@ -539,7 +690,7 @@ impl FoundryEngine {
             DISCUSSION: <key topic discussed>\n\
             Rules: only output items explicitly stated. If nothing significant, output NONE.".to_string() + &super::terms_hint();
 
-        let raw = self.complete(&system_prompt, format!("TRANSCRIPT:\n{}\n\nEXTRACT ITEMS:", context_text), 0.3).await?;
+        let raw = self.complete_as(&system_prompt, format!("TRANSCRIPT:\n{}\n\nEXTRACT ITEMS:", context_text), 0.3, true).await?;
         eprintln!("[Syntari Insights] raw: {:?}", &raw);
         if is_looping(&raw) {
             eprintln!("[Syntari Insights] Hallucination loop detected, discarding");
@@ -714,5 +865,36 @@ mod tests {
         assert!(is_looping(&"a b c d ".repeat(5)));
         assert!(is_degenerate(&"and ".repeat(40)));
         assert!(!is_looping("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"));
+    }
+
+    #[test]
+    fn segment_key_follows_the_text() {
+        assert_eq!(segment_key("s", "a: hi\n"), segment_key("s", "a: hi\n"));
+        assert_ne!(segment_key("s", "a: hi\n"), segment_key("s", "a: hi there\n")); // an edit invalidates
+        assert_ne!(segment_key("s", "a: hi\n"), segment_key("t", "a: hi\n"));
+    }
+
+    #[test]
+    fn completed_segments_are_stable_as_the_transcript_grows() {
+        let line = |i: usize| format!("A: {}\n", "word ".repeat(40) + &i.to_string());
+        let short = pack((0..30).map(line), 4000);
+        let long = pack((0..40).map(line), 4000);
+        assert!(short.len() > 1);
+        assert_eq!(short[..short.len() - 1], long[..short.len() - 1]); // only the tail segment changes
+    }
+
+    #[tokio::test]
+    async fn background_work_waits_for_a_pending_expansion() {
+        let lane = Arc::new(Lane::default());
+        let guard = lane.expansion_guard();
+        assert!(lane.expansion_pending());
+        let l = lane.clone();
+        let bg = tokio::spawn(async move { let _g = l.acquire_background().await; });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!bg.is_finished(), "background must wait while an expansion is pending");
+        let _p = lane.acquire_priority().await; // the expansion itself is never blocked by the waiting background task
+        drop(_p);
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), bg).await.expect("runs once idle").unwrap();
     }
 }

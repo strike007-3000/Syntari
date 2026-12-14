@@ -34,7 +34,7 @@ interface State {
   summaryStale: boolean; // exclusions changed after the summary was written
   modelMsg: string | null; // status line for the one-time model download, or a load error
   modelsReady: boolean; // Start stays disabled until the backend reports the models loaded
-  summarize: () => Promise<void>;
+  summarize: (reuse?: boolean) => Promise<void>; // reuse: take segment summaries made while recording (stop-time); the button regenerates
   setView: (v: View) => void;
   tickTimer: () => void;
   start: () => Promise<void>;
@@ -80,6 +80,10 @@ let insightInterval: ReturnType<typeof setInterval> | null = null;
 // Transcript chunks already sent for insight extraction (an index into the backend's list).
 let insightCursor = 0;
 let insightRun: Promise<void> = Promise.resolve(); // one extraction at a time, so the cursor never reads a chunk twice
+// The transcript as the summarizer sees it: excluded lines dropped, in time order.
+const summaryChunks = (transcript: State["transcript"]) => transcript.filter((c) => !c.excluded)
+  .sort((a, b) => a.ts - b.ts)
+  .map((c) => ({ start: c.start ?? c.ts / 1000, end: c.end ?? c.ts / 1000, speaker: c.speaker, text: c.text }));
 export const pollInsights = () => {
   // bound to the meeting it was queued for: by the time it runs, another one may be open while the backend still holds this one's transcript
   const { sessionId, startedAt } = useStore.getState();
@@ -93,6 +97,11 @@ export const pollInsights = () => {
       for (const item of items) useStore.getState().pushAutoNote(item, nowMs);
     } catch (e) {
       console.error("extract_insights failed:", e);
+    }
+    // while recording, the idle model pre-summarizes finished windows so the stop-time summary only does the tail
+    const { running, transcript } = useStore.getState();
+    if (running && useStore.getState().sessionId === sessionId && transcript.some((c) => !c.excluded)) {
+      await invoke("presummarize_transcript", { chunks: summaryChunks(transcript) }).catch((e) => console.error("presummarize failed:", e));
     }
   }));
 };
@@ -215,19 +224,17 @@ export const useStore = create<State>((set, get) => ({
     const { sessionId, startedAt } = get();
     set({ running: false, durationMs: clockNow(get()) - startedAt, paused: false, pausedAt: null });
     if (sessionId) persist((d) => d.execute("UPDATE sessions SET ended_at=? WHERE id=?", [Date.now(), sessionId]));
-    if (get().transcript.some((c) => !c.excluded)) get().summarize().catch(() => {}); // auto-summary; the button regenerates
+    if (get().transcript.some((c) => !c.excluded)) get().summarize(true).catch(() => {}); // auto-summary reuses the rolling cache; the button regenerates
     pollInsights(); // the tail since the last poll, where the action items usually are
   },
 
-  async summarize() {
+  async summarize(reuse = false) {
     const { transcript, sessionId } = get();
     if (!transcript.some((c) => !c.excluded)) throw new Error("No transcript to summarize");
     set({ summarizing: true });
     try {
-      const chunks = transcript.filter((c) => !c.excluded)
-        .sort((a, b) => a.ts - b.ts)
-        .map((c) => ({ start: c.start ?? c.ts / 1000, end: c.end ?? c.ts / 1000, speaker: c.speaker, text: c.text }));
-      const summary = await invoke<string>("summarize_transcript", { chunks });
+      const chunks = summaryChunks(transcript);
+      const summary = await invoke<string>("summarize_transcript", { chunks, reuse });
       // the user may have opened another meeting during a slow summary: save it, but don't show it there
       // if recording resumed meanwhile, this summary misses the new talk: keep it stale
       const stale = get().running && get().sessionId === sessionId ? 1 : 0;
