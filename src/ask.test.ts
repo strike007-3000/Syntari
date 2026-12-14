@@ -61,3 +61,20 @@ it("clips at the start and end of a meeting", () => {
   expect(buildPassages([hit(1, 1)])[0].context.split("\n")).toHaveLength(3);
   expect(buildPassages([hit(1, 20)])[0].context.split("\n")).toHaveLength(3);
 });
+
+it("keeps the cited, best-ranked hit when trimming a merged passage", () => {
+  // six matches 5 lines apart merge into one passage that is too long to keep whole; the line-28 hit ranks first
+  const withText = (rn: number): Hit => ({ ...hit(1, rn, 30), lines: hit(1, rn, 30).lines.map((l) => ({ ...l, text: `L${l.rn} ${"z".repeat(290)}` })) });
+  const out = buildPassages([28, 23, 18, 13, 8, 3].map(withText));
+  expect(out).toHaveLength(1);
+  expect(out[0].cid).toBe(127);
+  expect(out[0].context).toContain("L28 ");
+  expect(out[0].context).toContain("L23 "); // next-best match kept over the weaker ones
+  expect(out[0].context).not.toContain("L3 ");
+});
+
+it("reports the hit's own time, and the passage start separately", () => {
+  const [p] = buildPassages([hit(1, 10)]);
+  expect(p.ts).toBe(9000);
+  expect(p.startTs).toBe(7000);
+});

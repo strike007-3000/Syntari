@@ -510,7 +510,7 @@ export const useStore = create<State>((set, get) => ({
       prompt.push([n, passage]);
     };
     for (const p of buildPassages(hits)) {
-      add({ sessionId: p.sid, chunkId: p.cid, title: p.title, startedAt: p.startedAt, ts: p.ts, speaker: p.speaker, text: p.hitText }, `(${label(p.title, p.startedAt)} at ${fmtClock(p.ts)})\n${p.context}`);
+      add({ sessionId: p.sid, chunkId: p.cid, title: p.title, startedAt: p.startedAt, ts: p.ts, speaker: p.speaker, text: p.hitText }, `(${label(p.title, p.startedAt)} at ${fmtClock(p.startTs)})\n${p.context}`);
     }
     for (const r of await d.select<any[]>(noteSql, [match])) {
       const text = String(r.text).slice(0, 500);

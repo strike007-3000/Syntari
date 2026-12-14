@@ -29,7 +29,7 @@ export const CONTEXT_BUDGET = 6000;
 export interface Line { rn: number; cid: number; ts: number; speaker: string; text: string }
 /** A transcript search hit with its neighbouring lines (rn is the line's position in the meeting, in time order). */
 export interface Hit { sid: number; cid: number; title: string; startedAt: number; lines: Line[] }
-export interface Passage { sid: number; cid: number; title: string; startedAt: number; ts: number; speaker: string; hitText: string; context: string }
+export interface Passage { sid: number; cid: number; title: string; startedAt: number; ts: number; startTs: number; speaker: string; hitText: string; context: string }
 
 const render = (l: Line) => `${l.speaker}: ${l.text.slice(0, LINE_CHARS)}`;
 
@@ -38,7 +38,7 @@ const render = (l: Line) => `${l.speaker}: ${l.text.slice(0, LINE_CHARS)}`;
  * is capped, and the lot is cut to the budget in rank order. Passages come back best-ranked first.
  */
 export function buildPassages(hits: Hit[], budget = CONTEXT_BUDGET): Passage[] {
-  type Cluster = { hit: Hit; rank: number; lines: Map<number, Line>; hits: Set<number>; hitLine: Line; lo: number; hi: number };
+  type Cluster = { hit: Hit; rank: number; lines: Map<number, Line>; hits: Map<number, number>; hitLine: Line; lo: number; hi: number };
   const clusters: Cluster[] = [];
   const bySession = new Map<number, { hit: Hit; rank: number; hitLine: Line }[]>();
   hits.forEach((hit, rank) => {
@@ -55,10 +55,10 @@ export function buildPassages(hits: Hit[], budget = CONTEXT_BUDGET): Passage[] {
         cur.hi = Math.max(cur.hi, hi);
         if (rank < cur.rank) { cur.rank = rank; cur.hit = hit; cur.hitLine = hitLine; }
       } else {
-        cur = { hit, rank, lines: new Map(), hits: new Set(), hitLine, lo, hi };
+        cur = { hit, rank, lines: new Map(), hits: new Map(), hitLine, lo, hi };
         clusters.push(cur);
       }
-      cur.hits.add(hitLine.rn);
+      cur.hits.set(hitLine.rn, rank);
       for (const l of hit.lines) cur.lines.set(l.rn, l);
     }
   }
@@ -66,19 +66,27 @@ export function buildPassages(hits: Hit[], budget = CONTEXT_BUDGET): Passage[] {
   let left = budget;
   for (const c of clusters.sort((a, b) => a.rank - b.rank)) {
     let lines = [...c.lines.values()].filter((l) => l.rn >= c.lo && l.rn <= c.hi).sort((a, b) => a.rn - b.rn);
-    const dist = (l: Line) => Math.min(...[...c.hits].map((h) => Math.abs(h - l.rn)));
+    const dist = (l: Line) => Math.min(...[...c.hits.keys()].map((h) => Math.abs(h - l.rn)));
     const size = () => lines.reduce((n, l) => n + render(l).length + 1, 0);
     const cap = Math.min(PASSAGE_CHARS, left);
-    // over the cap: drop the line furthest from any hit, keeping the matches and what is closest to them
+    // over the cap: drop context before other matches (furthest from a match first) and weaker matches before stronger ones;
+    // the cited hit is never dropped, so the source always points at text the model received
+    const dropOrder = (a: Line, b: Line) => {
+      const ra = c.hits.get(a.rn), rb = c.hits.get(b.rn);
+      if ((ra === undefined) !== (rb === undefined)) return ra === undefined ? -1 : 1;
+      if (ra !== undefined && rb !== undefined) return rb - ra || b.rn - a.rn;
+      return dist(b) - dist(a) || b.rn - a.rn;
+    };
     while (lines.length > 1 && size() > cap) {
-      const far = lines.reduce((w, l) => (dist(l) > dist(w) || (dist(l) === dist(w) && l.rn > w.rn) ? l : w));
+      const far = lines.filter((l) => l.rn !== c.hitLine.rn).sort(dropOrder)[0];
+      if (!far) break;
       lines = lines.filter((l) => l !== far);
     }
     let context = lines.map(render).join("\n");
     if (context.length > cap) context = context.slice(0, cap);
     if (!context || (out.length && cap < LINE_CHARS)) continue; // too little budget left to be useful
     left -= context.length;
-    out.push({ sid: c.hit.sid, cid: c.hitLine.cid, title: c.hit.title, startedAt: c.hit.startedAt, ts: lines[0].ts, speaker: c.hitLine.speaker, hitText: c.hitLine.text.slice(0, 500), context });
+    out.push({ sid: c.hit.sid, cid: c.hitLine.cid, title: c.hit.title, startedAt: c.hit.startedAt, ts: c.hitLine.ts, startTs: lines[0].ts, speaker: c.hitLine.speaker, hitText: c.hitLine.text.slice(0, 500), context });
   }
   return out;
 }
