@@ -1,4 +1,4 @@
-import { ftsQuery, Source } from "./ask";
+import { ftsQuery, buildPassages, CONTEXT_LINES, Source, Hit, Line } from "./ask";
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
@@ -491,15 +491,37 @@ export const useStore = create<State>((set, get) => ({
     const match = ftsQuery(question);
     if (!match) return { answer: "Ask about something specific, like a person, a decision or a date.", sources: [] };
     const d = await getDb();
-    const from = (kind: "t" | "n") => kind === "t"
-      ? `SELECT s.id AS sid, x.chunk_id AS cid, s.title, s.started_at, x.ts_ms AS ts, x.speaker, x.text AS text, 0 AS is_summary FROM fts_transcript f JOIN transcript x ON x.rowid = f.rowid JOIN sessions s ON s.id = x.session_id WHERE fts_transcript MATCH ?1 ORDER BY f.rank LIMIT 10`
-      : `SELECT s.id AS sid, NULL AS cid, s.title, s.started_at, x.ts_ms AS ts, NULL AS speaker, COALESCE(x.expanded, x.raw) AS text, 0 AS is_summary FROM fts_notes f JOIN notes x ON x.rowid = f.rowid JOIN sessions s ON s.id = x.session_id WHERE fts_notes MATCH ?1 ORDER BY f.rank LIMIT 5`;
-    const summaries = `SELECT s.id AS sid, NULL AS cid, s.title, s.started_at, 0 AS ts, NULL AS speaker, s.summary AS text, 1 AS is_summary FROM fts_summary f JOIN sessions s ON s.rowid = f.rowid WHERE fts_summary MATCH ?1 ORDER BY f.rank LIMIT 2`;
-    const rows = [...(await d.select<any[]>(from("t"), [match])), ...(await d.select<any[]>(from("n"), [match])), ...(await d.select<any[]>(summaries, [match]))];
-    const sources: Source[] = rows.map((r, i) => ({ n: i + 1, sessionId: r.sid, chunkId: r.cid ?? undefined, title: r.title ?? "", startedAt: r.started_at, ts: r.ts, speaker: r.speaker ?? undefined, summary: !!r.is_summary, text: String(r.text).slice(0, 500) }));
+    const hitsSql = `SELECT s.id AS sid, x.chunk_id AS cid, s.title, s.started_at FROM fts_transcript f JOIN transcript x ON x.rowid = f.rowid JOIN sessions s ON s.id = x.session_id WHERE fts_transcript MATCH ?1 ORDER BY f.rank LIMIT 10`;
+    // the hit's line and CONTEXT_LINES on each side, by position in the meeting (ids can be negative after a re-transcription)
+    const windowSql = `WITH o AS (SELECT chunk_id AS cid, ts_ms AS ts, speaker, text, ROW_NUMBER() OVER (ORDER BY ts_ms, chunk_id) AS rn FROM transcript WHERE session_id = ?1) SELECT cid, ts, speaker, text, rn FROM o WHERE rn BETWEEN (SELECT rn FROM o WHERE cid = ?2) - ${CONTEXT_LINES} AND (SELECT rn FROM o WHERE cid = ?2) + ${CONTEXT_LINES} ORDER BY rn`;
+    const noteSql = `SELECT s.id AS sid, s.title, s.started_at, x.ts_ms AS ts, COALESCE(x.expanded, x.raw) AS text FROM fts_notes f JOIN notes x ON x.rowid = f.rowid JOIN sessions s ON s.id = x.session_id WHERE fts_notes MATCH ?1 ORDER BY f.rank LIMIT 5`;
+    const summarySql = `SELECT s.id AS sid, s.title, s.started_at, s.summary AS text FROM fts_summary f JOIN sessions s ON s.rowid = f.rowid WHERE fts_summary MATCH ?1 ORDER BY f.rank LIMIT 2`;
+    const hits: Hit[] = [];
+    for (const h of await d.select<any[]>(hitsSql, [match])) {
+      const lines = await d.select<Line[]>(windowSql, [h.sid, h.cid]);
+      hits.push({ sid: h.sid, cid: h.cid, title: h.title ?? "", startedAt: h.started_at, lines });
+    }
+    const label = (title: string, startedAt: number) => title || new Date(startedAt).toLocaleDateString();
+    const sources: Source[] = [];
+    const prompt: [number, string][] = [];
+    const add = (s: Omit<Source, "n">, passage: string) => {
+      const n = sources.length + 1;
+      sources.push({ n, ...s });
+      prompt.push([n, passage]);
+    };
+    for (const p of buildPassages(hits)) {
+      add({ sessionId: p.sid, chunkId: p.cid, title: p.title, startedAt: p.startedAt, ts: p.ts, speaker: p.speaker, text: p.hitText }, `(${label(p.title, p.startedAt)} at ${fmtClock(p.ts)})\n${p.context}`);
+    }
+    for (const r of await d.select<any[]>(noteSql, [match])) {
+      const text = String(r.text).slice(0, 500);
+      add({ sessionId: r.sid, title: r.title ?? "", startedAt: r.started_at, ts: r.ts, text }, `(${label(r.title ?? "", r.started_at)} at ${fmtClock(r.ts)}) ${text}`);
+    }
+    for (const r of await d.select<any[]>(summarySql, [match])) {
+      const text = String(r.text).slice(0, 500);
+      add({ sessionId: r.sid, title: r.title ?? "", startedAt: r.started_at, ts: 0, summary: true, text }, `(${label(r.title ?? "", r.started_at)} summary) ${text}`);
+    }
     if (!sources.length) return { answer: "I found nothing about that in your meetings.", sources };
-    const when = (s: Source) => `${s.title || new Date(s.startedAt).toLocaleDateString()} ${s.summary ? "summary" : `at ${fmtClock(s.ts)}`}${s.speaker ? `, ${s.speaker}` : ""}`;
-    const answer = await invoke<string>("ask_meetings", { question, passages: sources.map((s) => [s.n, `(${when(s)}) ${s.text}`]) });
+    const answer = await invoke<string>("ask_meetings", { question, passages: prompt });
     return { answer, sources };
   },
 

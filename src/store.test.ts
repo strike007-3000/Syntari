@@ -1,5 +1,6 @@
 import { it, expect, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import Database from "@tauri-apps/plugin-sql";
 import { useStore, pollInsights, clockNow } from "./store";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -27,4 +28,21 @@ it("freezes the meeting clock while paused and does not count the pause on resum
   vi.setSystemTime(75_000);
   expect(clockNow(useStore.getState()) - useStore.getState().startedAt).toBe(11_000);
   vi.useRealTimers();
+});
+
+it("sends the model a hit with its neighbouring lines, merged, not a lone line", async () => {
+  const lines = [1, 2, 3, 4, 5, 6].map((rn) => ({ rn, cid: rn, ts: rn * 1000, speaker: rn % 2 ? "You" : "Remote", text: rn === 3 ? "agreed, Friday" : `line ${rn}` }));
+  const select = vi.fn(async (sql: string, args: unknown[]) => {
+    if (sql.includes("fts_transcript")) return [{ sid: 1, cid: 3, title: "Plan", started_at: 0 }, { sid: 1, cid: 5, title: "Plan", started_at: 0 }];
+    if (sql.includes("ROW_NUMBER")) return lines.filter((l) => Math.abs(l.rn - (args[1] as number)) <= 2);
+    return [];
+  });
+  vi.mocked(Database.load).mockResolvedValue({ select } as never);
+  vi.mocked(invoke).mockResolvedValue("Friday [1]");
+  const res = await useStore.getState().ask("when did we agree on the deadline");
+  const [, { passages }] = vi.mocked(invoke).mock.lastCall as unknown as [string, { passages: [number, string][] }];
+  expect(passages).toHaveLength(1);
+  expect(passages[0][1]).toContain("You: line 1\nRemote: line 2\nYou: agreed, Friday\nRemote: line 4\nYou: line 5\nRemote: line 6");
+  expect(res.sources).toHaveLength(1);
+  expect(res.sources[0]).toMatchObject({ n: 1, chunkId: 3, text: "agreed, Friday" });
 });
