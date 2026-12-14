@@ -45,6 +45,7 @@ it("sends the model a hit with its neighbouring lines, merged, not a lone line",
   expect(passages[0][1]).toContain("You: line 1\nRemote: line 2\nYou: agreed, Friday\nRemote: line 4\nYou: line 5\nRemote: line 6");
   expect(res.sources).toHaveLength(1);
   expect(res.sources[0]).toMatchObject({ n: 1, chunkId: 3, text: "agreed, Friday" });
+});
 
 it("pre-summarizes the live transcript after a poll, without excluded lines", async () => {
   vi.mocked(invoke).mockReset();
