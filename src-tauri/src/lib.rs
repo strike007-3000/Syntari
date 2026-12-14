@@ -326,10 +326,10 @@ async fn extract_insights(app: AppHandle, from: usize) -> Result<(Vec<InsightIte
 }
 
 #[tauri::command]
-async fn summarize_transcript(app: AppHandle, chunks: Vec<ai::engine::TranscriptChunk>) -> Result<String, String> {
+async fn summarize_transcript(app: AppHandle, chunks: Vec<ai::engine::TranscriptChunk>, reuse: Option<bool>) -> Result<String, String> {
     let st = app.state::<AppState>();
     let engine = st.ai_engine.read().await;
-    engine.summarize(&chunks, |i, n| { let _ = app.emit("summarize-progress", serde_json::json!({ "part": i, "total": n })); }).await
+    engine.summarize(&chunks, reuse.unwrap_or(false), |i, n| { let _ = app.emit("summarize-progress", serde_json::json!({ "part": i, "total": n })); }).await
 }
 
 /// Summarizes finished 4000-char windows of the live transcript while the model is idle, so the stop-time summary only does the tail.

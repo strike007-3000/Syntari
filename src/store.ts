@@ -34,7 +34,7 @@ interface State {
   summaryStale: boolean; // exclusions changed after the summary was written
   modelMsg: string | null; // status line for the one-time model download, or a load error
   modelsReady: boolean; // Start stays disabled until the backend reports the models loaded
-  summarize: () => Promise<void>;
+  summarize: (reuse?: boolean) => Promise<void>; // reuse: take segment summaries made while recording (stop-time); the button regenerates
   setView: (v: View) => void;
   tickTimer: () => void;
   start: () => Promise<void>;
@@ -224,17 +224,17 @@ export const useStore = create<State>((set, get) => ({
     const { sessionId, startedAt } = get();
     set({ running: false, durationMs: clockNow(get()) - startedAt, paused: false, pausedAt: null });
     if (sessionId) persist((d) => d.execute("UPDATE sessions SET ended_at=? WHERE id=?", [Date.now(), sessionId]));
-    if (get().transcript.some((c) => !c.excluded)) get().summarize().catch(() => {}); // auto-summary; the button regenerates
+    if (get().transcript.some((c) => !c.excluded)) get().summarize(true).catch(() => {}); // auto-summary reuses the rolling cache; the button regenerates
     pollInsights(); // the tail since the last poll, where the action items usually are
   },
 
-  async summarize() {
+  async summarize(reuse = false) {
     const { transcript, sessionId } = get();
     if (!transcript.some((c) => !c.excluded)) throw new Error("No transcript to summarize");
     set({ summarizing: true });
     try {
       const chunks = summaryChunks(transcript);
-      const summary = await invoke<string>("summarize_transcript", { chunks });
+      const summary = await invoke<string>("summarize_transcript", { chunks, reuse });
       // the user may have opened another meeting during a slow summary: save it, but don't show it there
       // if recording resumed meanwhile, this summary misses the new talk: keep it stale
       const stale = get().running && get().sessionId === sessionId ? 1 : 0;

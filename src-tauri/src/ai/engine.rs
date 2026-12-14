@@ -44,6 +44,7 @@ pub struct FoundryEngine {
     is_ready: bool,
     lane: Lane, // one chat request at a time; transcription does not wait behind it
     segment_cache: std::sync::Mutex<std::collections::HashMap<u64, String>>, // finished segment summaries, keyed by a hash of the prompt
+    segment_gate: tokio::sync::Mutex<()>, // serializes segment summaries so a repeat of in-flight work hits the cache
     final_summary: AtomicBool, // a stop-time summary is running: background pre-summarizing yields to it
 }
 
@@ -229,6 +230,7 @@ impl FoundryEngine {
             is_ready: false,
             lane: Default::default(),
             segment_cache: Default::default(),
+            segment_gate: Default::default(),
             final_summary: AtomicBool::new(false),
         }
     }
@@ -305,6 +307,7 @@ impl FoundryEngine {
             is_ready: true,
             lane: Default::default(),
             segment_cache: Default::default(),
+            segment_gate: Default::default(),
             final_summary: AtomicBool::new(false),
         })
     }
@@ -572,20 +575,31 @@ impl FoundryEngine {
         pack(chunks.iter().map(|c| format!("{}: {}\n", c.speaker, c.text)), Self::SEGMENT_CHARS)
     }
 
-    /// Summary of one segment, from the cache when this exact text was already summarized.
-    async fn summarize_segment(&self, sys: &str, seg: &str, background: bool) -> Result<String, String> {
+    /// Summary of one segment. With `reuse`, an identical segment already summarized comes from the cache;
+    /// without it (an explicit regenerate) the model runs again. Failed generations are never cached.
+    async fn summarize_segment(&self, sys: &str, seg: &str, background: bool, reuse: bool) -> Result<String, String> {
         let key = segment_key(sys, seg);
-        if let Some(hit) = self.segment_cache.lock().unwrap().get(&key) {
-            return Ok(hit.clone());
+        // One segment at a time: a stop-time summary that needs the segment pre-summarizing is generating waits for it, then hits the cache.
+        let _gate = self.segment_gate.lock().await;
+        if reuse {
+            if let Some(hit) = self.segment_cache.lock().unwrap().get(&key) {
+                return Ok(hit.clone());
+            }
         }
         let user = format!("TRANSCRIPT:\n{seg}\nSUMMARY:");
         // Fallback keeps the guarantee: the user gets the raw excerpt, never garbage.
-        let out = self.complete_checked_as(sys, &user, background, || format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())).await?;
-        let mut cache = self.segment_cache.lock().unwrap();
-        if cache.len() >= 256 {
-            cache.clear();
+        let failed = AtomicBool::new(false);
+        let out = self.complete_checked_as(sys, &user, background, || {
+            failed.store(true, Ordering::SeqCst);
+            format!("_Automatic summary failed for this section; excerpt:_\n\n{}", seg.chars().take(1500).collect::<String>())
+        }).await?;
+        if !failed.load(Ordering::SeqCst) {
+            let mut cache = self.segment_cache.lock().unwrap();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, out.clone());
         }
-        cache.insert(key, out.clone());
         Ok(out)
     }
 
@@ -605,7 +619,7 @@ impl FoundryEngine {
             if self.segment_cache.lock().unwrap().contains_key(&segment_key(&sys, seg)) {
                 continue;
             }
-            self.summarize_segment(&sys, seg, true).await?;
+            self.summarize_segment(&sys, seg, true, true).await?;
             done += 1;
         }
         Ok(done)
@@ -613,7 +627,7 @@ impl FoundryEngine {
 
     /// Summarize a whole transcript. Long transcripts are summarized in segments, then merged;
     /// segments already summarized while recording come from the cache.
-    pub async fn summarize(&self, chunks: &[TranscriptChunk], on_part: impl Fn(usize, usize)) -> Result<String, String> {
+    pub async fn summarize(&self, chunks: &[TranscriptChunk], reuse: bool, on_part: impl Fn(usize, usize)) -> Result<String, String> {
         if chunks.is_empty() {
             return Err("Transcript is empty".into());
         }
@@ -633,7 +647,7 @@ impl FoundryEngine {
         for seg in segments {
             done += 1;
             on_part(done, total.max(done));
-            parts.push(self.summarize_segment(&sys, &seg, true).await?);
+            parts.push(self.summarize_segment(&sys, &seg, true, reuse).await?);
         }
         // Merge in rounds so a long meeting's partial summaries never outgrow one prompt.
         while parts.len() > 1 {
